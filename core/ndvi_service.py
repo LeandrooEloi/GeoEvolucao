@@ -1,73 +1,87 @@
-import ee
+# -*- coding: utf-8 -*-
 
-def _colecao_por_sensor(sensor):
-    if sensor == "Sentinel-2":
-        return ee.ImageCollection("COPERNICUS/S2_SR_HARMONIZED"), "B8", "B4"
-    elif sensor == "Landsat 8":
-        return ee.ImageCollection("LANDSAT/LC08/C02/T1_L2"), "SR_B5", "SR_B4"
+try:
+    import ee
+except ImportError:
+    ee = None
+
+
+def _require_ee():
+    if ee is None:
+        raise RuntimeError(
+            'A biblioteca earthengine-api nao esta instalada no Python do QGIS.'
+        )
+
+
+def _colecao_sensor(sensor_nome):
+    if sensor_nome == 'Sentinel-2':
+        return {
+            'collection': 'COPERNICUS/S2_SR_HARMONIZED',
+            'scale': 10
+        }
+
+    if sensor_nome == 'Landsat 8':
+        return {
+            'collection': 'LANDSAT/LC08/C02/T1_L2',
+            'scale': 30
+        }
+
+    raise RuntimeError(f'Sensor nao suportado: {sensor_nome}')
+
+
+def _ndvi_sentinel(img):
+    ndvi = img.normalizedDifference(['B8', 'B4']).rename('ndvi')
+    return ndvi.copyProperties(img, ['system:time_start'])
+
+
+def _ndvi_landsat8(img):
+    red = img.select('SR_B4').multiply(0.0000275).add(-0.2)
+    nir = img.select('SR_B5').multiply(0.0000275).add(-0.2)
+    ndvi = nir.subtract(red).divide(nir.add(red)).rename('ndvi')
+    return ndvi.copyProperties(img, ['system:time_start'])
+
+
+def calcular_ndvi_medio_periodo(sensor_nome, data_inicio, data_fim, ee_geom):
+    _require_ee()
+
+    conf = _colecao_sensor(sensor_nome)
+
+    collection = (
+        ee.ImageCollection(conf['collection'])
+        .filterBounds(ee_geom)
+        .filterDate(data_inicio, data_fim)
+    )
+
+    if sensor_nome == 'Sentinel-2':
+        collection = collection.filter(ee.Filter.lte('CLOUDY_PIXEL_PERCENTAGE', 20))
+        ndvi_collection = collection.map(_ndvi_sentinel)
     else:
-        raise ValueError(f"Sensor não suportado: {sensor}")
+        collection = collection.filter(ee.Filter.lte('CLOUD_COVER', 20))
+        ndvi_collection = collection.map(_ndvi_landsat8)
 
+    quantidade = int(collection.size().getInfo())
+    if quantidade == 0:
+        raise RuntimeError(
+            f'Nenhuma imagem encontrada para {sensor_nome} no periodo {data_inicio} a {data_fim}.'
+        )
 
-def _aplicar_mascara_basica(img, sensor):
-    if sensor == "Sentinel-2":
-        return img.divide(10000)
-    elif sensor == "Landsat 8":
-        return img.multiply(0.0000275).add(-0.2)
-    return img
+    ndvi_mean_image = ndvi_collection.mean()
 
-
-def _calcular_ndvi_medio(colecao, geom, banda_nir, banda_red, sensor):
-    imagem = colecao.map(lambda img: _aplicar_mascara_basica(img, sensor)) \
-                    .median() \
-                    .clip(geom)
-
-    ndvi = imagem.normalizedDifference([banda_nir, banda_red]).rename("NDVI")
-
-    stats = ndvi.reduceRegion(
+    stats = ndvi_mean_image.reduceRegion(
         reducer=ee.Reducer.mean(),
-        geometry=geom,
-        scale=30,
-        maxPixels=1e13
-    )
+        geometry=ee_geom,
+        scale=conf['scale'],
+        maxPixels=1e13,
+        bestEffort=True
+    ).getInfo()
 
-    return ndvi, stats.get("NDVI")
-
-
-def comparar_periodos(perimetro, a_ini, a_fim, b_ini, b_fim, sensor):
-    colecao_base, banda_nir, banda_red = _colecao_por_sensor(sensor)
-
-    colecao_a = colecao_base.filterBounds(perimetro).filterDate(a_ini, a_fim)
-    colecao_b = colecao_base.filterBounds(perimetro).filterDate(b_ini, b_fim)
-
-    ndvi_img_a, ndvi_a = _calcular_ndvi_medio(
-        colecao_a, perimetro, banda_nir, banda_red, sensor
-    )
-    ndvi_img_b, ndvi_b = _calcular_ndvi_medio(
-        colecao_b, perimetro, banda_nir, banda_red, sensor
-    )
-
-    diff_img = ndvi_img_b.subtract(ndvi_img_a).rename("NDVI_DIFF")
-
-    diff_stats = diff_img.reduceRegion(
-        reducer=ee.Reducer.mean(),
-        geometry=perimetro,
-        scale=30,
-        maxPixels=1e13
-    ).get("NDVI_DIFF")
-
-    area_ha = perimetro.area().divide(10000)
-
-    delta_ndvi = ee.Number(ndvi_b).subtract(ee.Number(ndvi_a))
+    ndvi_medio = stats.get('ndvi')
+    if ndvi_medio is None:
+        raise RuntimeError(
+            f'Nao foi possivel calcular o NDVI medio para {sensor_nome} no periodo informado.'
+        )
 
     return {
-        "sensor": sensor,
-        "area_ha": area_ha.getInfo(),
-        "ndvi_medio_a": ee.Number(ndvi_a).getInfo(),
-        "ndvi_medio_b": ee.Number(ndvi_b).getInfo(),
-        "delta_ndvi": delta_ndvi.getInfo(),
-        "ndvi_diff_medio": ee.Number(diff_stats).getInfo(),
-        "ndvi_img_a": ndvi_img_a,
-        "ndvi_img_b": ndvi_img_b,
-        "ndvi_diff_img": diff_img,
+        'ndvi_medio': float(ndvi_medio),
+        'quantidade_imagens': quantidade
     }
